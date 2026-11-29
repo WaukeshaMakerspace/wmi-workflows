@@ -50,6 +50,7 @@ on:
 
 permissions:
   contents: read
+  actions: read  # list workflow runs, to skip superseded CI runs
 
 concurrency:
   group: merge-gate-${{ github.event.check_run.head_sha || inputs.pr || 'sweep' }}
@@ -77,6 +78,7 @@ jobs:
           QA_APP_SLUG: ${{ vars.QA_APP_SLUG }}
           BUILDER_LOGIN: ${{ vars.BUILDER_LOGIN }}
           PR_INPUT: ${{ inputs.pr }}
+          ACTIONS_TOKEN: ${{ github.token }}
         with:
           github-token: ${{ steps.merger.outputs.token }}
           script: |
@@ -86,6 +88,10 @@ jobs:
               if (!env[k]) { core.setFailed(`Variable ${k} is not set.`); return; }
             }
             const required = { 'code-review': env.REVIEWER_APP_SLUG, qa: env.QA_APP_SLUG };
+            // The job's own token (actions: read) lists workflow runs; the Merger
+            // App's token may not have that permission. github-script v7 has no
+            // getOctokit; the client's own class takes another token.
+            const actions = new github.constructor({ auth: env.ACTIONS_TOKEN });
 
             const info = (await github.rest.repos.get({ owner, repo })).data;
             const ok = new Set(['success', 'neutral', 'skipped']);
@@ -116,7 +122,22 @@ jobs:
               if (pr.draft) { core.info(`${tag}: draft PR.`); continue; }
               if (pr.user.login !== env.BUILDER_LOGIN) { core.info(`${tag}: opened by ${pr.user.login}, not the builder account. Left alone.`); continue; }
 
-              const runs = await github.paginate(github.rest.checks.listForRef, { owner, repo, ref: sha, filter: 'latest', per_page: 100 });
+              const all = await github.paginate(github.rest.checks.listForRef, { owner, repo, ref: sha, filter: 'latest', per_page: 100 });
+              // filter: 'latest' works per check suite, and every run of a workflow
+              // is its own suite. A workflow that ran again on this commit (a PR
+              // closed and reopened to restart CI) still lists its older runs'
+              // cancelled or failed checks. Drop the suites of every run except the
+              // newest per workflow and event. Only proven-stale suites go, so a
+              // gap in this listing leaves the gate strict, never lenient.
+              const wfRuns = await actions.paginate(actions.rest.actions.listWorkflowRunsForRepo, { owner, repo, head_sha: sha, per_page: 100 });
+              const newest = new Map();
+              for (const w of wfRuns) {
+                const k = `${w.workflow_id}/${w.event}`;
+                if (!newest.has(k) || w.id > newest.get(k).id) newest.set(k, w);
+              }
+              const stale = new Set(wfRuns.filter(w => newest.get(`${w.workflow_id}/${w.event}`) !== w).map(w => w.check_suite_id));
+              const runs = all.filter(r => !(r.check_suite && stale.has(r.check_suite.id)));
+              if (stale.size) core.info(`${tag}: ignoring ${all.length - runs.length} check run(s) from ${stale.size} superseded workflow run(s).`);
               const notPassed = Object.entries(required).find(([name, slug]) => {
                 const run = runs.find(r => r.name === name && r.app && r.app.slug === slug);
                 return !run || run.status !== 'completed' || run.conclusion !== 'success';
