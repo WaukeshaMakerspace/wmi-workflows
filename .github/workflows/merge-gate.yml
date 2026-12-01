@@ -7,8 +7,10 @@
 # A PR merges when all of these hold on its head commit:
 #   - it is open, not a draft, targets the default branch, and was opened by
 #     the builder machine account (vars.BUILDER_LOGIN)
-#   - a check named code-review from the Reviewer App passed
-#   - a check named qa from the QA App passed
+#   - a check named code-review from the Reviewer App passed, and a check
+#     named qa from the QA App passed: every run of each on the commit is
+#     finished (or abandoned: in progress for more than 3 hours) and the one
+#     that finished last succeeded
 #   - every other check run and commit status passed, was neutral or skipped
 #
 # Triggers: the completion of a code-review or qa check, a manual run for one
@@ -138,11 +140,30 @@ jobs:
               const stale = new Set(wfRuns.filter(w => newest.get(`${w.workflow_id}/${w.event}`) !== w).map(w => w.check_suite_id));
               const runs = all.filter(r => !(r.check_suite && stale.has(r.check_suite.id)));
               if (stale.size) core.info(`${tag}: ignoring ${all.length - runs.length} check run(s) from ${stale.size} superseded workflow run(s).`);
-              const notPassed = Object.entries(required).find(([name, slug]) => {
-                const run = runs.find(r => r.name === name && r.app && r.app.slug === slug);
-                return !run || run.status !== 'completed' || run.conclusion !== 'success';
-              });
-              if (notPassed) { core.info(`${tag}: ${notPassed[0]} from ${notPassed[1]} has not passed on ${sha}.`); continue; }
+              // Required checks are decided on every run of them on this commit, not
+              // the newest per suite: two QA runs can be open on one PR at once (web-
+              // platform PR 202, 2026-11-29, merged on a PASS that a second run
+              // overturned; CYB-2363). QA posts its check in_progress when it starts,
+              // so any run still open means wait; otherwise the run that finished last
+              // decides. A run open for more than 3 hours is an agent run that died
+              // without closing it: it is ignored, so it cannot block the PR forever.
+              const history = await github.paginate(github.rest.checks.listForRef, { owner, repo, ref: sha, filter: 'all', per_page: 100 });
+              const abandonAfter = 3 * 3600 * 1000;
+              let notPassed;
+              for (const [name, slug] of Object.entries(required)) {
+                const mine = history.filter(r => r.name === name && r.app && r.app.slug === slug);
+                const open = mine.filter(r => r.status !== 'completed');
+                const live = open.filter(r => Date.now() - Date.parse(r.started_at || r.created_at) < abandonAfter);
+                if (open.length > live.length) core.info(`${tag}: ignoring ${open.length - live.length} ${name} run(s) open for over 3 hours.`);
+                const done = mine.filter(r => r.status === 'completed');
+                const last = done.reduce((a, b) => !a || Date.parse(b.completed_at) > Date.parse(a.completed_at) ||
+                  (b.completed_at === a.completed_at && b.id > a.id) ? b : a, null);
+                if (live.length) notPassed = `${live.length} ${name} run(s) from ${slug} still ${live.map(r => r.status).join(', ')}`;
+                else if (!last) notPassed = `${name} from ${slug} has not finished`;
+                else if (last.conclusion !== 'success') notPassed = `the last ${name} run from ${slug} ended ${last.conclusion}`;
+                if (notPassed) break;
+              }
+              if (notPassed) { core.info(`${tag}: ${notPassed} on ${sha}.`); continue; }
               const other = runs.filter(r => !(r.name in required));
               const pending = other.filter(r => r.status !== 'completed');
               const failed = other.filter(r => r.status === 'completed' && !ok.has(r.conclusion));
