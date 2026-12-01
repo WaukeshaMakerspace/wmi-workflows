@@ -9,8 +9,8 @@
 #     the builder machine account (vars.BUILDER_LOGIN)
 #   - a check named code-review from the Reviewer App passed, and a check
 #     named qa from the QA App passed: every run of each on the commit is
-#     finished (or abandoned: in progress for more than 3 hours) and the one
-#     that finished last succeeded
+#     finished (runs in progress for more than 3 hours and runs closed as
+#     cancelled are skipped) and the one that finished last succeeded
 #   - every other check run and commit status passed, was neutral or skipped
 #
 # Triggers: the completion of a code-review or qa check, a manual run for one
@@ -147,6 +147,8 @@ jobs:
               // so any run still open means wait; otherwise the run that finished last
               // decides. A run open for more than 3 hours is an agent run that died
               // without closing it: it is ignored, so it cannot block the PR forever.
+              // A run QA closed as cancelled (abandoned, or a duplicate) holds no
+              // verdict and is skipped the same way.
               const history = await github.paginate(github.rest.checks.listForRef, { owner, repo, ref: sha, filter: 'all', per_page: 100 });
               const abandonAfter = 3 * 3600 * 1000;
               let notPassed;
@@ -155,7 +157,7 @@ jobs:
                 const open = mine.filter(r => r.status !== 'completed');
                 const live = open.filter(r => Date.now() - Date.parse(r.started_at || r.created_at) < abandonAfter);
                 if (open.length > live.length) core.info(`${tag}: ignoring ${open.length - live.length} ${name} run(s) open for over 3 hours.`);
-                const done = mine.filter(r => r.status === 'completed');
+                const done = mine.filter(r => r.status === 'completed' && r.conclusion !== 'cancelled');
                 const last = done.reduce((a, b) => !a || Date.parse(b.completed_at) > Date.parse(a.completed_at) ||
                   (b.completed_at === a.completed_at && b.id > a.id) ? b : a, null);
                 if (live.length) notPassed = `${live.length} ${name} run(s) from ${slug} still ${live.map(r => r.status).join(', ')}`;
